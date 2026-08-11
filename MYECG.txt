@@ -1,0 +1,240 @@
+[8/11/2026 9:47 AM] Frequency: # ====================== 1. IMPORT LIBRARIES ======================
+import os
+import random
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.metrics import classification_report, confusion_matrix
+import tensorflow as tf
+from tensorflow.keras.preprocessing.image import ImageDataGenerator, load_img, img_to_array
+from tensorflow.keras.applications import EfficientNetB0
+from tensorflow.keras.applications.efficientnet import preprocess_input
+from tensorflow.keras.layers import Dense, GlobalAveragePooling2D, Dropout
+from tensorflow.keras.models import Model
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
+
+print("TensorFlow version:", tf.version)
+print("GPU Available:", tf.config.list_physical_devices('GPU'))
+
+# ====================== 2. MOUNT GOOGLE DRIVE ======================
+from google.colab import drive
+drive.mount('/content/drive')
+
+# ====================== 3. SET PATH (CHANGE THIS) ======================
+# Example: base_dir = "/content/drive/MyDrive/ECG_images/train"
+# or wherever the class folders are located
+
+base_dir = "/content/drive/MyDrive/ECG_images"   # ← CHANGE THIS to your real path
+
+print("Data path:", base_dir)
+print("Path exists:", os.path.exists(base_dir))
+print("Folders inside:", os.listdir(base_dir))
+
+# ====================== 4. SETTINGS ======================
+IMG_SIZE = 224
+BATCH_SIZE = 32
+EPOCHS = 15
+NUM_CLASSES = 4          # Change if your dataset has different number of classes
+
+# ====================== 5. DATA GENERATORS ======================
+train_datagen = ImageDataGenerator(
+    preprocessing_function=preprocess_input,
+    rotation_range=15,
+    width_shift_range=0.1,
+    height_shift_range=0.1,
+    shear_range=0.1,
+    zoom_range=0.1,
+    horizontal_flip=True,
+    fill_mode='nearest',
+    validation_split=0.2
+)
+
+train_generator = train_datagen.flow_from_directory(
+    base_dir,
+    target_size=(IMG_SIZE, IMG_SIZE),
+    batch_size=BATCH_SIZE,
+    class_mode='categorical',
+    subset='training',
+    shuffle=True
+)
+
+val_generator = train_datagen.flow_from_directory(
+    base_dir,
+    target_size=(IMG_SIZE, IMG_SIZE),
+    batch_size=BATCH_SIZE,
+    class_mode='categorical',
+    subset='validation',
+    shuffle=False
+)
+
+class_names = list(train_generator.class_indices.keys())
+print("\nClass indices:", train_generator.class_indices)
+print("Training samples:", train_generator.samples)
+print("Validation samples:", val_generator.samples)
+
+# ====================== 6. VISUALIZE SAMPLE IMAGES ======================
+def show_sample_images(data_dir, classes, num_images=4):
+    plt.figure(figsize=(14, 10))
+    for i, class_name in enumerate(classes):
+        class_path = os.path.join(data_dir, class_name)
+        images = [f for f in os.listdir(class_path) if f.lower().endswith(('.jpg', '.jpeg', '.png'))]
+        selected = random.sample(images, min(num_images, len(images)))
+        
+        for j, img_name in enumerate(selected):
+            img = load_img(os.path.join(class_path, img_name), target_size=(224, 224))
+            plt.subplot(len(classes), num_images, i * num_images + j + 1)
+            plt.imshow(img)
+            plt.title(class_name if j == 0 else "", fontsize=11, fontweight='bold')
+            plt.axis('off')
+    
+    plt.suptitle("Sample ECG Images from Each Class", fontsize=16, fontweight='bold')
+    plt.tight_layout()
+    plt.show()
+
+show_sample_images(base_dir, class_names)
+
+# ====================== 7. BUILD MODEL ======================
+base_model = EfficientNetB0(
+    weights='imagenet',
+    include_top=False,
+    input_shape=(IMG_SIZE, IMG_SIZE, 3)
+)
+
+base_model.trainable = False
+
+x = base_model.output
+x = GlobalAveragePooling2D()(x)
+x = Dropout(0.3)(x)
+x = Dense(256, activation='relu')(x)
+x = Dropout(0.2)(x)
+outputs = Dense(NUM_CLASSES, activation='softmax')(x)
+
+model = Model(inputs=base_model.input, outputs=outputs)
+
+model.compile(
+    optimizer=Adam(learning_rate=0.001),
+    loss='categorical_crossentropy',
+    metrics=['accuracy']
+)
+
+model.summary()
+[8/11/2026 9:47 AM] Frequency: # ====================== 8. CALLBACKS ======================
+callbacks = [
+    EarlyStopping(monitor='val_accuracy', patience=5, restore_best_weights=True, verbose=1),
+    ReduceLROnPlateau(monitor='val_loss', factor=0.3, patience=2, min_lr=1e-7, verbose=1),
+    ModelCheckpoint('/content/drive/MyDrive/best_ecg_model.h5',
+                    monitor='val_accuracy', save_best_only=True, verbose=1)
+]
+
+# ====================== 9. TRAIN (Phase 1) ======================
+print("\n----- Phase 1: Training top layers -----")
+history = model.fit(
+    train_generator,
+    epochs=EPOCHS,
+    validation_data=val_generator,
+    callbacks=callbacks
+)
+
+# ====================== 10. FINE-TUNING ======================
+print("\n----- Phase 2: Fine-tuning -----")
+base_model.trainable = True
+
+for layer in base_model.layers[:100]:
+    layer.trainable = False
+
+model.compile(
+    optimizer=Adam(learning_rate=1e-5),
+    loss='categorical_crossentropy',
+    metrics=['accuracy']
+)
+
+history_fine = model.fit(
+    train_generator,
+    epochs=8,
+    validation_data=val_generator,
+    callbacks=callbacks
+)
+
+# ====================== 11. EVALUATE ======================
+print("\n----- Final Evaluation -----")
+val_loss, val_acc = model.evaluate(val_generator)
+print(f"\n✅ Validation Accuracy: {val_acc*100:.2f}%")
+print(f"✅ Validation Loss: {val_loss:.4f}")
+
+# ====================== 12. CLASSIFICATION REPORT + CONFUSION MATRIX ======================
+y_pred = model.predict(val_generator)
+y_pred_classes = np.argmax(y_pred, axis=1)
+y_true = val_generator.classes
+
+print("\nClassification Report:")
+print(classification_report(y_true, y_pred_classes, target_names=class_names))
+
+plt.figure(figsize=(9, 7))
+cm = confusion_matrix(y_true, y_pred_classes)
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=class_names, yticklabels=class_names)
+plt.title("Confusion Matrix - ECG Heart Disease Classification", fontsize=14, fontweight='bold')
+plt.ylabel("True Label")
+plt.xlabel("Predicted Label")
+plt.show()
+
+# ====================== 13. LEARNING CURVES ======================
+def plot_curves(history, history_fine=None):
+    if history_fine:
+        acc = history.history['accuracy'] + history_fine.history['accuracy']
+        val_acc = history.history['val_accuracy'] + history_fine.history['val_accuracy']
+        loss = history.history['loss'] + history_fine.history['loss']
+        val_loss = history.history['val_loss'] + history_fine.history['val_loss']
+    else:
+        acc = history.history['accuracy']
+        val_acc = history.history['val_accuracy']
+        loss = history.history['loss']
+        val_loss = history.history['val_loss']
+
+    epochs = range(1, len(acc)+1)
+
+    plt.figure(figsize=(16, 6))
+    plt.subplot(1, 2, 1)
+    plt.plot(epochs, acc, 'b-', label='Train Accuracy', linewidth=2)
+    plt.plot(epochs, val_acc, 'r-', label='Val Accuracy', linewidth=2)
+    plt.title('Accuracy', fontsize=14, fontweight='bold')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+
+    plt.subplot(1, 2, 2)
+    plt.plot(epochs, loss, 'b-', label='Train Loss', linewidth=2)
+    plt.plot(epochs, val_loss, 'r-', label='Val Loss', linewidth=2)
+    plt.title('Loss', fontsize=14, fontweight='bold')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    plt.show()
+
+plot_curves(history, history_fine)
+
+# ====================== 14. SAVE MODEL ======================
+model.save('/content/drive/MyDrive/ecg_heart_disease_model.h5')
+print("\n✅ Model saved to Google Drive!")
+
+# ====================== 15. PREDICT NEW ECG IMAGE ======================
+def predict_ecg(image_path):
+    img = load_img(image_path, target_size=(224, 224))
+    img_array = img_to_array(img)
+    img_array = preprocess_input(img_array)
+    img_array = np.expand_dims(img_array, axis=0)
+
+    pred = model.predict(img_array, verbose=0)
+    class_idx = np.argmax(pred)
+    confidence = np.max(pred) * 100
+
+    plt.figure(figsize=(6,6))
+    plt.imshow(img)
+    plt.title(f"Predicted: {class_names[class_idx]}\nConfidence: {confidence:.2f}%",
+[8/11/2026 9:47 AM] Frequency: fontsize=14, fontweight='bold', color='green')
+    plt.axis('off')
+    plt.show()
+
+    print(f"Predicted: {class_names[class_idx]}")
+    print(f"Confidence: {confidence:.2f}%")
